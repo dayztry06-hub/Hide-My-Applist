@@ -132,6 +132,15 @@ class HMAService(val pms: IPackageManager) : IHMAService.Stub() {
             frameworkHooks.add(PlatformCompatHook(this))
         }
 
+        // Closes the checkUidPermission / checkPermission app-list leak (PermissionManagerService
+        // exists since Android 10 / Q). Harmlessly no-ops on Android 17 QPR2+ where AOSP filters it.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            frameworkHooks.add(PermissionManagerHook(this))
+        }
+
+        // Masks the PackageInstaller MODE_INHERIT_EXISTING existence side-channel. Registered last.
+        frameworkHooks.add(PackageInstallerSessionHook(this))
+
         frameworkHooks.forEach(IFrameworkHook::load)
         logI(TAG, "Hooks installed")
     }

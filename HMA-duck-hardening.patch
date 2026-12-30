@@ -1,0 +1,334 @@
+diff --git a/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/HMAService.kt b/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/HMAService.kt
+index 870c41e..7216b9a 100644
+--- a/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/HMAService.kt
++++ b/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/HMAService.kt
+@@ -132,6 +132,15 @@ class HMAService(val pms: IPackageManager) : IHMAService.Stub() {
+             frameworkHooks.add(PlatformCompatHook(this))
+         }
+ 
++        // Closes the checkUidPermission / checkPermission app-list leak (PermissionManagerService
++        // exists since Android 10 / Q). Harmlessly no-ops on Android 17 QPR2+ where AOSP filters it.
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            frameworkHooks.add(PermissionManagerHook(this))
++        }
++
++        // Masks the PackageInstaller MODE_INHERIT_EXISTING existence side-channel. Registered last.
++        frameworkHooks.add(PackageInstallerSessionHook(this))
++
+         frameworkHooks.forEach(IFrameworkHook::load)
+         logI(TAG, "Hooks installed")
+     }
+diff --git a/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/SystemConfigUtils.kt b/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/SystemConfigUtils.kt
+new file mode 100644
+index 0000000..9c91f78
+--- /dev/null
++++ b/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/SystemConfigUtils.kt
+@@ -0,0 +1,32 @@
++package icu.nullptr.hidemyapplist.xposed
++
++import android.util.ArraySet
++import android.util.SparseArray
++import com.github.kyuubiran.ezxhelper.utils.findMethod
++
++/**
++ * Reads SystemConfig's static system-permission map (uid -> granted permissions).
++ *
++ * Ported from HMA-OSS's SystemConfigUtils. Used by PermissionManagerHook so that a
++ * rewritten checkUidPermission / checkPermission result still returns GRANTED for a
++ * legitimate system uid that actually holds the permission, instead of breaking it.
++ *
++ * Resolved against EzXHelper's classloader, which HMAService initialises to the
++ * system_server classloader, so com.android.server.SystemConfig is reachable here.
++ */
++@Suppress("UNCHECKED_CAST")
++object SystemConfigUtils {
++
++    private val systemConfig: Any? by lazy {
++        runCatching {
++            findMethod("com.android.server.SystemConfig") { name == "getInstance" }.invoke(null)
++        }.getOrNull()
++    }
++
++    val systemPermissions: SparseArray<ArraySet<String>> by lazy {
++        runCatching {
++            findMethod("com.android.server.SystemConfig") { name == "getSystemPermissions" }
++                .invoke(systemConfig) as SparseArray<ArraySet<String>>
++        }.getOrElse { SparseArray() }
++    }
++}
+diff --git a/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/hook/PackageInstallerSessionHook.kt b/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/hook/PackageInstallerSessionHook.kt
+new file mode 100644
+index 0000000..3caee1c
+--- /dev/null
++++ b/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/hook/PackageInstallerSessionHook.kt
+@@ -0,0 +1,116 @@
++package icu.nullptr.hidemyapplist.xposed.hook
++
++import android.content.pm.PackageInstaller
++import android.os.Process
++import com.github.kyuubiran.ezxhelper.utils.findMethodOrNull
++import com.github.kyuubiran.ezxhelper.utils.hookBefore
++import de.robv.android.xposed.XC_MethodHook
++import de.robv.android.xposed.XposedHelpers
++import icu.nullptr.hidemyapplist.common.Constants
++import icu.nullptr.hidemyapplist.xposed.*
++import java.lang.reflect.Constructor
++
++/**
++ * Masks the PackageInstaller MODE_INHERIT_EXISTING package-existence side-channel.
++ *
++ * A caller can open a PackageInstaller session with MODE_INHERIT_EXISTING and
++ * appPackageName = <target>. During validation the system throws
++ * PackageManagerException(-2, "Missing existing base package") when that base package does
++ * not exist, and proceeds otherwise — so the caller learns whether <target> is installed
++ * without ever listing packages. This is the probe Duck Detector runs as
++ * "PackageInstaller existence".
++ *
++ * Ported from HMA-OSS PR #219. When the session is MODE_INHERIT_EXISTING, owned by a regular
++ * app, and the target package is hidden from the session's installer uid, we make validation
++ * throw the exact "Missing existing base package" exception — identical to the absent-package
++ * case — so existence stays invisible.
++ */
++class PackageInstallerSessionHook(private val service: HMAService) : IFrameworkHook {
++
++    companion object {
++        private const val TAG = "PackageInstallerSessionHook"
++        private const val INSTALL_FAILED_INVALID_APK = -2
++        private const val MISSING_EXISTING_BASE_PACKAGE = "Missing existing base package"
++        private const val PER_USER_RANGE = 100000
++        private const val PACKAGE_INSTALLER_SESSION_CLASS =
++            "com.android.server.pm.PackageInstallerSession"
++        private const val PACKAGE_MANAGER_EXCEPTION_CLASS =
++            "com.android.server.pm.PackageManagerException"
++    }
++
++    @Volatile
++    private var pmExceptionCtor: Constructor<*>? = null
++
++    private val hooks = mutableListOf<XC_MethodHook.Unhook>()
++
++    override fun load() {
++        logI(TAG, "Load hook")
++
++        // validateApkInstallLocked is the modern name; validateInstallLocked the older fallback.
++        val method = findMethodOrNull(PACKAGE_INSTALLER_SESSION_CLASS, findSuper = true) {
++            name == "validateApkInstallLocked"
++        } ?: findMethodOrNull(PACKAGE_INSTALLER_SESSION_CLASS, findSuper = true) {
++            name == "validateInstallLocked"
++        }
++        if (method == null) {
++            logI(TAG, "No validate*InstallLocked method found, skipping")
++            return
++        }
++
++        hooks += method.hookBefore { param ->
++            runCatching {
++                val session = param.thisObject
++                val params = XposedHelpers.getObjectField(session, "params") ?: return@hookBefore
++                val mode = XposedHelpers.getIntField(params, "mode")
++                if (mode != PackageInstaller.SessionParams.MODE_INHERIT_EXISTING) return@hookBefore
++
++                val targetPackage = XposedHelpers.getObjectField(params, "appPackageName") as? String
++                if (targetPackage.isNullOrEmpty()) return@hookBefore
++
++                val callingUid = XposedHelpers.getIntField(session, "mInstallerUid")
++                // Only regular app installers; leave system and non-app uids untouched.
++                if (callingUid < 0 ||
++                    callingUid == Constants.UID_SYSTEM ||
++                    callingUid % PER_USER_RANGE < Process.FIRST_APPLICATION_UID
++                ) return@hookBefore
++
++                val callingApps = Utils.binderLocalScope {
++                    service.pms.getPackagesForUid(callingUid)
++                } ?: return@hookBefore
++                val caller = callingApps.firstOrNull { service.shouldHide(it, targetPackage) }
++                    ?: return@hookBefore
++
++                val exception = createMissingBasePackageException(session.javaClass.classLoader)
++                    ?: return@hookBefore
++                param.throwable = exception
++                service.filterCount++
++                logD(TAG, "@validate: hiding $targetPackage from $caller ($callingUid)")
++            }.onFailure {
++                logE(TAG, "Fatal error occurred, disable hooks", it)
++                unload()
++            }
++        }
++    }
++
++    /** Builds PackageManagerException(-2, "Missing existing base package") via the server classloader. */
++    private fun createMissingBasePackageException(classLoader: ClassLoader?): Throwable? {
++        val ctor = pmExceptionCtor ?: runCatching {
++            Class.forName(PACKAGE_MANAGER_EXCEPTION_CLASS, false, classLoader)
++                .getDeclaredConstructor(Int::class.java, String::class.java)
++                .apply { isAccessible = true }
++        }.onFailure {
++            logE(TAG, "Failed to resolve PackageManagerException(int, String)", it)
++        }.getOrNull()?.also { pmExceptionCtor = it } ?: return null
++
++        return runCatching {
++            ctor.newInstance(INSTALL_FAILED_INVALID_APK, MISSING_EXISTING_BASE_PACKAGE) as Throwable
++        }.onFailure {
++            logE(TAG, "Failed to instantiate PackageManagerException", it)
++        }.getOrNull()
++    }
++
++    override fun unload() {
++        hooks.forEach { it.unhook() }
++        hooks.clear()
++    }
++}
+diff --git a/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/hook/PermissionManagerHook.kt b/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/hook/PermissionManagerHook.kt
+new file mode 100644
+index 0000000..6649397
+--- /dev/null
++++ b/xposed/src/main/java/icu/nullptr/hidemyapplist/xposed/hook/PermissionManagerHook.kt
+@@ -0,0 +1,148 @@
++package icu.nullptr.hidemyapplist.xposed.hook
++
++import android.Manifest
++import android.content.pm.PackageManager
++import android.os.Binder
++import android.os.Build
++import android.util.ArrayMap
++import com.github.kyuubiran.ezxhelper.utils.findMethodOrNull
++import com.github.kyuubiran.ezxhelper.utils.hookAfter
++import de.robv.android.xposed.XC_MethodHook
++import icu.nullptr.hidemyapplist.common.Constants
++import icu.nullptr.hidemyapplist.xposed.*
++
++/**
++ * Closes the checkUidPermission / checkPermission app-list leak.
++ *
++ * Dr-TSNG's HMA hides packages at the shouldFilterApplication chokepoint, which covers
++ * getPackagesForUid / getInstalledPackages. But permission-by-uid queries do NOT go
++ * through that filter: a detector can walk app uids, call checkUidPermission(perm, uid)
++ * (or ActivityManagerService.checkPermission), and find a uid that is GRANTED a
++ * permission while getPackagesForUid returns empty for it — a contradiction that reveals
++ * a hidden package. This is the "UID permission visibility" discrepancy flagged by
++ * detectors such as Duck Detector.
++ *
++ * This hook is a port of HMA-OSS's PermissionManagerHook. After the real method returns
++ * GRANTED, if the target uid's package should be hidden from the caller, the result is
++ * rewritten to DENIED — unless the uid is a legitimate system uid that actually holds the
++ * permission (preserved via SystemConfigUtils.systemPermissions), so system behaviour is
++ * not broken.
++ *
++ * Background (from HMA-OSS):
++ *  - Android 10-14: sharedUid packages (e.g. Termux) leaked.
++ *  - Android 15 - 17 QPR1: all packages leaked.
++ *  - Android 17 QPR2+: Google added withFilteredSnapshot for checkUidPermission, so the
++ *    real method already returns DENIED for a filtered package and this hook no-ops.
++ */
++class PermissionManagerHook(private val service: HMAService) : IFrameworkHook {
++
++    companion object {
++        private const val TAG = "PermissionManagerHook"
++
++        // Hidden framework constants (not in the public SDK).
++        private const val INTERACT_ACROSS_USERS = "android.permission.INTERACT_ACROSS_USERS"
++        private const val INTERACT_ACROSS_USERS_FULL = "android.permission.INTERACT_ACROSS_USERS_FULL"
++
++        private const val PERMISSION_MANAGER_SERVICE_CLASS =
++            "com.android.server.pm.permission.PermissionManagerService"
++        private const val ACTIVITY_MANAGER_SERVICE_CLASS =
++            "com.android.server.am.ActivityManagerService"
++    }
++
++    /**
++     * A permission is also effectively granted when the uid holds a stronger permission that
++     * implies it. Mirrors HMA-OSS so a legit system uid keeps the correct answer.
++     */
++    private val fullerPermissions = ArrayMap<String, String>().apply {
++        this[Manifest.permission.ACCESS_COARSE_LOCATION] = Manifest.permission.ACCESS_FINE_LOCATION
++        this[INTERACT_ACROSS_USERS] = INTERACT_ACROSS_USERS_FULL
++    }
++
++    private val hooks = mutableListOf<XC_MethodHook.Unhook>()
++
++    override fun load() {
++        logI(TAG, "Load hook")
++
++        // PermissionManagerService.checkUidPermission(permName, uid[, deviceId]) — Android 10+.
++        findMethodOrNull(PERMISSION_MANAGER_SERVICE_CLASS, findSuper = true) {
++            name == "checkUidPermission"
++        }?.hookAfter { param ->
++            runCatching {
++                if ((param.result as? Int) != PackageManager.PERMISSION_GRANTED) return@hookAfter
++                // Resolved by type to stay robust against arg-order changes across versions.
++                val permissionName = param.args.firstOrNull { it is String } as? String ?: return@hookAfter
++                val targetUid = param.args.firstOrNull { it is Int } as? Int ?: return@hookAfter
++                // Android Q passed the caller uid explicitly at index 4; otherwise use the binder caller.
++                val callingUid = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
++                    param.args.getOrNull(4) as? Int
++                } else {
++                    Binder.getCallingUid()
++                }
++                maybeHidePermission(param, "checkUidPermission", callingUid, targetUid, permissionName)
++            }.onFailure {
++                logE(TAG, "Fatal error occurred, disable hooks", it)
++                unload()
++            }
++        }?.let(hooks::add)
++
++        // ActivityManagerService.checkPermission / checkPermissionForDevice(permission, pid, uid[, ...]).
++        for (methodName in arrayOf("checkPermission", "checkPermissionForDevice")) {
++            findMethodOrNull(ACTIVITY_MANAGER_SERVICE_CLASS, findSuper = true) {
++                name == methodName
++            }?.hookAfter { param ->
++                runCatching {
++                    if ((param.result as? Int) != PackageManager.PERMISSION_GRANTED) return@hookAfter
++                    val permissionName = param.args.getOrNull(0) as? String ?: return@hookAfter
++                    val targetUid = param.args.getOrNull(2) as? Int ?: return@hookAfter
++                    maybeHidePermission(param, methodName, Binder.getCallingUid(), targetUid, permissionName)
++                }.onFailure {
++                    logE(TAG, "Fatal error occurred, disable hooks", it)
++                    unload()
++                }
++            }?.let(hooks::add)
++        }
++    }
++
++    private fun maybeHidePermission(
++        param: XC_MethodHook.MethodHookParam,
++        methodName: String,
++        callingUid: Int?,
++        targetUid: Int,
++        permissionName: String,
++    ) {
++        if (callingUid == null || callingUid == Constants.UID_SYSTEM) return
++
++        // Resolve names as system (clear calling identity) so the real package behind the uid
++        // is seen regardless of visibility filtering applied to the original caller.
++        val targetApp = Utils.binderLocalScope {
++            service.pms.getPackagesForUid(targetUid)
++        }?.firstOrNull() ?: return
++        val callingApps = Utils.binderLocalScope {
++            service.pms.getPackagesForUid(callingUid)
++        } ?: return
++
++        val caller = callingApps.firstOrNull { service.shouldHide(it, targetApp) } ?: return
++
++        param.result = returnSystemUidGrantedPermission(targetUid, permissionName)
++        service.filterCount++
++        logD(TAG, "@$methodName caller: $callingUid $caller, target: $targetUid $targetApp ($permissionName)")
++    }
++
++    /**
++     * Replica of AOSP PermissionService's system-uid permission check: a system uid keeps a
++     * GRANTED result for a permission it genuinely holds (directly or via a fuller permission);
++     * everything else is rewritten to DENIED.
++     */
++    private fun returnSystemUidGrantedPermission(uid: Int, permissionName: String): Int {
++        val uidPermissions = SystemConfigUtils.systemPermissions[uid] ?: return PackageManager.PERMISSION_DENIED
++        if (permissionName in uidPermissions) return PackageManager.PERMISSION_GRANTED
++        val fuller = fullerPermissions[permissionName]
++        if (fuller != null && fuller in uidPermissions) return PackageManager.PERMISSION_GRANTED
++        return PackageManager.PERMISSION_DENIED
++    }
++
++    override fun unload() {
++        hooks.forEach { it.unhook() }
++        hooks.clear()
++    }
++}
