@@ -15,8 +15,21 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Write properties
-        run: echo buildWithGitSuffix=true >> local.properties
+      - name: Create debug keystore + properties
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$(pwd)/debug.jks" \
+            -storepass android -keypass android \
+            -alias androiddebugkey \
+            -dname "CN=Android Debug, O=Android, C=US" \
+            -keyalg RSA -keysize 2048 -validity 10000
+          {
+            echo "buildWithGitSuffix=true"
+            echo "fileDir=$(pwd)/debug.jks"
+            echo "storePassword=android"
+            echo "keyAlias=androiddebugkey"
+            echo "keyPassword=android"
+          } >> local.properties
       - name: Build debug APK
         run: |
           echo 'org.gradle.jvmargs=-Xmx2048m' >> gradle.properties
