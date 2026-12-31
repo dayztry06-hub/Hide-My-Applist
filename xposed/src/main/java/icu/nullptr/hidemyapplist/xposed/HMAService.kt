@@ -145,6 +145,7 @@ class HMAService(val pms: IPackageManager) : IHMAService.Stub() {
         frameworkHooks.add(DpmHook(this))
         frameworkHooks.add(InputMethodHook(this))
         frameworkHooks.add(UsageStatsHook(this))
+        frameworkHooks.add(AppWidgetHook(this))
 
         frameworkHooks.forEach(IFrameworkHook::load)
         logI(TAG, "Hooks installed")
