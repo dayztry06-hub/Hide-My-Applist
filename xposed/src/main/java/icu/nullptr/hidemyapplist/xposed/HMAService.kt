@@ -141,6 +141,10 @@ class HMAService(val pms: IPackageManager) : IHMAService.Stub() {
         // Masks the PackageInstaller MODE_INHERIT_EXISTING existence side-channel. Registered last.
         frameworkHooks.add(PackageInstallerSessionHook(this))
         frameworkHooks.add(PackageManagerNativeHook(this))
+        frameworkHooks.add(AccountManagerHook(this))
+        frameworkHooks.add(DpmHook(this))
+        frameworkHooks.add(InputMethodHook(this))
+        frameworkHooks.add(UsageStatsHook(this))
 
         frameworkHooks.forEach(IFrameworkHook::load)
         logI(TAG, "Hooks installed")
